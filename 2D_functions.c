@@ -16,7 +16,8 @@ float randomIn(double min, double max) {
 */
 void  ini_ran(int SEMILLA)
 {
-    int INI,FACTOR,SUM,i;
+    unsigned int INI,FACTOR,SUM; // unsigned: INI*FACTOR desborda y con int con signo eso es comportamiento indefinido en C (mismos valores)
+    int i;
     srand(SEMILLA);
     INI=SEMILLA;
     FACTOR=67397;
@@ -29,6 +30,19 @@ void  ini_ran(int SEMILLA)
     }
 
     ind_ran=ig1=ig2=ig3=0;
+}
+
+/*
+    Seed from the clock and the process id (for seed = 0).
+    Antes se usaba solo time(NULL): dos programas lanzados en el mismo segundo (por ejemplo en un bucle
+    o en paralelo) tenían la misma semilla y daban configuraciones, redes o dinámicas idénticas.
+    Se deja en 30 bits para que seed + i*1000 no desborde un int.
+*/
+int seed_from_clock(void){
+    unsigned int s = (unsigned int)time(NULL) ^ ((unsigned int)GETPID() * 2654435761u);
+    s &= 0x3FFFFFFFu;
+    if (s == 0) s = 1;
+    return (int)s;
 }
 
 /*
@@ -64,7 +78,10 @@ double box_muller(){
     double r1, r2, s, u1;
     
     // Generate two uniform random numbers between 0 and 1
-    r1 = Random();
+    // Random() puede devolver 0 exacto y log(0) = -inf deja la neurona en NaN para siempre
+    do {
+        r1 = Random();
+    } while (r1 <= 0.0);
     r2 = Random();
 
     // Apply the Box-Muller transform
@@ -450,30 +467,63 @@ int load_adjacency_matrix(const char *filename, uint8_t *AdjMatrix_flat, int N) 
 }
 
 /*
-    Initialize the Izhikevich parameters for excitatory and inhibitory neurons with some variability.
-    Ne: number of excitatory neurons
+    Randomly choose which neurons are inhibitory (exactly Ni of the N neurons).
+    Antes las inhibitorias eran siempre las últimas Ni (por índice). En los cultivos agregados las neuronas
+    se escriben agrupadas por centro, así que las inhibitorias eran agregados enteros.
+    N: total number of neurons
     Ni: number of inhibitory neurons
+    is_inhibitory: output array, 1 if the neuron is inhibitory, 0 if it is excitatory
+*/
+void assign_neuron_types(int N, int Ni, int *is_inhibitory) {
+
+    int *order = (int *)malloc(N * sizeof(int));
+
+    for (int i = 0; i < N; i++) {
+        order[i] = i;
+        is_inhibitory[i] = 0;
+    }
+
+    // Fisher-Yates: barajamos los índices y las Ni primeras del orden barajado son inhibitorias
+    for (int i = N - 1; i > 0; i--) {
+        int k = (int)(randomInPR(0.0, 1.0) * (i + 1));
+        if (k > i) k = i;
+        int tmp = order[i];
+        order[i] = order[k];
+        order[k] = tmp;
+    }
+
+    for (int i = 0; i < Ni; i++) {
+        is_inhibitory[order[i]] = 1;
+    }
+
+    free(order);
+}
+
+/*
+    Initialize the Izhikevich parameters for excitatory and inhibitory neurons with some variability.
+    is_inhibitory: 1 if the neuron is inhibitory, 0 if it is excitatory
     a, b, c, d: arrays to store the parameters for each neuron
 */
 void init_izhikevich_parameters(
-    int N, int Ne, int Ni,
+    int N, const int *is_inhibitory,
     double *a, double *b, double *c, double *d
 ) {
-    for (int i = 0; i < Ne; i++) { // Para las excitatorias, a es 0.02, b es 0.2, c varía entre -65 y -50, d varía entre 2 y 8
-        double re = randomInPR(0.0, 1.0);
-        a[i] = 0.02;
-        b[i] = 0.2;
-        c[i] = -65.0 + 15.0 * re * re;
-        d[i] = 8.0 - 6.0 * re * re;
-    }
+    for (int i = 0; i < N; i++) {
 
-    for (int i = 0; i < Ni; i++) { // Para las inhibitorias, a varía entre 0.02 y 0.1, b varía entre 0.25 y 0.2, c es -65, d es 2
-        double ri = randomInPR(0.0, 1.0);
-        int idx = Ne + i;
-        a[idx] = 0.02 + 0.08 * ri;
-        b[idx] = 0.25 - 0.05 * ri;
-        c[idx] = -65.0;
-        d[idx] = 2.0;
+        if (!is_inhibitory[i]) { // Para las excitatorias, a es 0.02, b es 0.2, c varía entre -65 y -50, d varía entre 2 y 8
+            double re = randomInPR(0.0, 1.0);
+            a[i] = 0.02;
+            b[i] = 0.2;
+            c[i] = -65.0 + 15.0 * re * re;
+            d[i] = 8.0 - 6.0 * re * re;
+        }
+        else { // Para las inhibitorias, a varía entre 0.02 y 0.1, b varía entre 0.25 y 0.2, c es -65, d es 2
+            double ri = randomInPR(0.0, 1.0);
+            a[i] = 0.02 + 0.08 * ri;
+            b[i] = 0.25 - 0.05 * ri;
+            c[i] = -65.0;
+            d[i] = 2.0;
+        }
     }
 }
 
@@ -482,15 +532,14 @@ void init_izhikevich_parameters(
     A: adjacency matrix (flattened)
     S: weight matrix to be filled (flattened)
     N: total number of neurons
-    Ne: number of excitatory neurons
-    Ni: number of inhibitory neurons
+    is_inhibitory: 1 if the neuron is inhibitory, 0 if it is excitatory
     max_exc_weight: maximum weight for excitatory connections
     max_inh_weight: maximum weight for inhibitory connections
 */
 void build_weight_matrix(
     const uint8_t *A,
     double *S,
-    int N, int Ne, int Ni,
+    int N, const int *is_inhibitory,
     double max_exc_weight,
     double max_inh_weight
 ) {
@@ -499,7 +548,7 @@ void build_weight_matrix(
 
             double w;
 
-            if (source < Ne) {
+            if (!is_inhibitory[source]) {
                 w = max_exc_weight * randomInPR(0.0, 1.0);
             } else {
                 w = -max_inh_weight * randomInPR(0.0, 1.0);
@@ -607,17 +656,37 @@ int simulate_izhikevich(
     double *I = (double *)malloc(N * sizeof(double));
     double *S = (double *)malloc(N * N * sizeof(double));
     int *fired = (int *)malloc(N * sizeof(int));
+    int *is_inhibitory = (int *)malloc(N * sizeof(int));
 
     // Esto es para verificar que la memoria se ha asignado correctamente
-    if (!a || !b || !c || !d || !v || !u || !I || !S || !fired) {
+    if (!a || !b || !c || !d || !v || !u || !I || !S || !fired || !is_inhibitory) {
         fprintf(stderr, "Memory allocation error in simulate_izhikevich.\n");
-        free(a); free(b); free(c); free(d); free(v); free(u); free(I); free(S); free(fired);
+        free(a); free(b); free(c); free(d); free(v); free(u); free(I); free(S); free(fired); free(is_inhibitory);
         return -1;
     }
 
+    // El 20% de inhibitorias se sortea al azar (antes eran las últimas por índice)
+    assign_neuron_types(N, Ni, is_inhibitory);
+
     // Inicializa los parámetros de las neuronas a, b, c, d y construye la matriz sináptica S a partir de la matriz de adyacencia A
-    init_izhikevich_parameters(N, Ne, Ni, a, b, c, d);
-    build_weight_matrix(A, S, N, Ne, Ni, max_exc_weight, max_inh_weight);
+    init_izhikevich_parameters(N, is_inhibitory, a, b, c, d);
+    build_weight_matrix(A, S, N, is_inhibitory, max_exc_weight, max_inh_weight);
+
+    // Se guarda qué neuronas son inhibitorias (índices desde 1, como en el fichero de spikes) en <salida>_inhibitory.txt
+    char inh_filename[MAX_STRING_LENGTH];
+    strncpy(inh_filename, output_filename, MAX_STRING_LENGTH - 20);
+    inh_filename[MAX_STRING_LENGTH - 20] = '\0';
+    char *inh_dot = strrchr(inh_filename, '.');
+    if (inh_dot) *inh_dot = '\0';
+    strcat(inh_filename, "_inhibitory.txt");
+    FILE *inh_file = fopen(inh_filename, "w");
+    if (inh_file) {
+        fprintf(inh_file, "# inhibitory neuron (index from 1, as in the spike file)\n");
+        for (int i = 0; i < N; i++) {
+            if (is_inhibitory[i]) fprintf(inh_file, "%d\n", i + 1);
+        }
+        fclose(inh_file);
+    }
 
     // Inicializa las variables de estado v y u
     for (int i = 0; i < N; i++) {
@@ -628,7 +697,7 @@ int simulate_izhikevich(
     FILE *out = fopen(output_filename, "w");
     if (!out) {
         perror("Error opening output file");
-        free(a); free(b); free(c); free(d); free(v); free(u); free(I); free(S); free(fired);
+        free(a); free(b); free(c); free(d); free(v); free(u); free(I); free(S); free(fired); free(is_inhibitory);
         return -1;
     }
 
@@ -641,11 +710,13 @@ int simulate_izhikevich(
     for (int t = 1; t <= SIM_TIME; t++) {
 
         // Ruido gaussiano para las neuronas excitatorias, ruido más pequeño para las inhibitorias
-        for (int i = 0; i < Ne; i++) {
-            I[i] = noise_max * box_muller();
-        }
-        for (int i = Ne; i < N; i++) {
-            I[i] = 2.0 * box_muller();
+        for (int i = 0; i < N; i++) {
+            if (!is_inhibitory[i]) {
+                I[i] = noise_max * box_muller();
+            }
+            else {
+                I[i] = 2.0 * box_muller();
+            }
         }
 
         // Detectar qué neuronas han disparado (v >= 30) y almacenar sus índices en el array fired
@@ -695,7 +766,7 @@ int simulate_izhikevich(
     printf("Total spikes: %lld\n", total_spikes);
     printf("Dynamics saved in: %s\n", output_filename);
 
-    free(a); free(b); free(c); free(d); free(v); free(u); free(I); free(S); free(fired);
+    free(a); free(b); free(c); free(d); free(v); free(u); free(I); free(S); free(fired); free(is_inhibitory);
     return 0;
 }
 
@@ -870,12 +941,13 @@ void sticky_circle2D(double initial_segment_vector_x, double initial_segment_vec
                 }
             }
 
-            // if (axon_simulation != NULL) {
-            //     fprintf(axon_simulation, "%d\t%d\t%d\t%f\t%f\t%f\t%f\n",
-            //             neuron_idx, segment_idx, subsegment_idx,
-            //             x, y,
-            //             x_next, y_next);
-            // }
+            // Antes estaba comentado y en el círculo solo se guardaban los arcos sobre la pared
+            if (axon_simulation != NULL) {
+                fprintf(axon_simulation, "%d\t%d\t%d\t%f\t%f\t%f\t%f\n",
+                        neuron_idx, segment_idx, subsegment_idx,
+                        x, y,
+                        x_next, y_next);
+            }
 
             subsegment_idx++;
         }

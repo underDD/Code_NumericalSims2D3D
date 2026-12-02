@@ -2,8 +2,6 @@
 
 int main(int argc, char *argv[]) {
 
-    ini_ran(time(NULL));
-
     if (argc < 8) {
         fprintf(stderr,
             "Usage:\n"
@@ -21,7 +19,12 @@ int main(int argc, char *argv[]) {
     unsigned int seed = (unsigned int)atoi(argv[6]);
     int sim_number = atoi(argv[7]);
 
-    srand(seed);
+    // Antes se hacía ini_ran(time(NULL)) y la semilla no se usaba: dos dinámicas lanzadas en el mismo segundo eran idénticas.
+    // seed = 0 --> semilla aleatoria (reloj + proceso). Se suma sim_number para que cada simulación sea una realización distinta y reproducible
+    if (seed == 0){
+        seed = (unsigned int)seed_from_clock();
+    }
+    ini_ran((int)(seed + (unsigned int)sim_number));
 
     int N = get_matrix_size(adj_filename);
     if (N <= 0) {

@@ -1,5 +1,8 @@
 from fileinput import filename
 import subprocess
+import os
+import shutil
+import warnings
 import numpy as np
 from pathlib import Path
 from pypalettes import load_cmap
@@ -10,6 +13,56 @@ import networkx as nx
 # from numba import njit
 
 sunset2 = load_cmap('Sunset2', cmap_type='continuous')
+
+
+def run_c_program(args, expected_file, show_prints_c=False):
+    """
+    Ejecuta un programa de C y comprueba que ha funcionado.
+    Antes, si el C fallaba, Python no se enteraba (no se miraba returncode) y devolvía igualmente el nombre del fichero.
+    Además se borra antes el fichero esperado: si el C escribiera otro nombre, así no se lee en silencio un fichero antiguo.
+    """
+    Path(expected_file).unlink(missing_ok=True)
+
+    result = subprocess.run(args, capture_output=True, text=True)
+
+    if show_prints_c:
+        print(result.stdout)
+        print(result.stderr)
+
+    if result.returncode != 0:
+        raise RuntimeError(f"{args[0]} ha fallado (código {result.returncode}):\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")
+
+    if not Path(expected_file).exists():
+        raise RuntimeError(f"{args[0]} no ha creado {expected_file}: el nombre en C y en Python no coincide.\n{result.stdout[-2000:]}")
+
+    return result
+
+
+def find_gcc():
+    """gcc de MSYS2 si existe (Windows); si no, el gcc del PATH. Antes la ruta de Windows estaba fija."""
+    gcc = "C:/msys64/ucrt64/bin/gcc.exe"
+    if Path(gcc).exists():
+        return gcc
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        raise RuntimeError("No se encuentra gcc (ni C:/msys64/ucrt64/bin/gcc.exe ni en el PATH).")
+    return gcc
+
+
+def compile_c_program(gcc, flags, sources, output):
+    result = subprocess.run([gcc, *flags, *sources, "-o", output, "-lm"], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"Error al compilar {output}:\n{result.stderr}")
+    return result
+
+
+def load_inhibitory(filename_dynamics):
+    """
+    Índices (desde 1, como en el fichero de spikes) de las neuronas inhibitorias de una dinámica.
+    El C los guarda en <fichero de la dinámica>_inhibitory.txt. Ahora se sortean al azar (antes eran las últimas).
+    """
+    filename_inh = str(filename_dynamics).replace(".txt", "_inhibitory.txt")
+    return np.loadtxt(filename_inh, comments="#", dtype=int, ndmin=1)
 
 # @njit
 def load_neuron_params(filename, nrows_skiped=1):
@@ -37,7 +90,7 @@ def run_2D_tune_positions(parameters2D, show_prints_c = False, show_prints_contr
         if show_prints_control:
             print("Creating configuration:", filename)
 
-        result = subprocess.run([
+        result = run_c_program([
             "./2D_tune_positions.exe",
             str(parameters2D["L"]),
             str(parameters2D["rho"]),
@@ -52,11 +105,7 @@ def run_2D_tune_positions(parameters2D, show_prints_c = False, show_prints_contr
             str(parameters2D["base_sigma"]),
             str(parameters2D["BC_type"]),
             str(parameters2D["geometry"])
-        ], capture_output=True, text=True)
-
-        if show_prints_c:
-            print(result.stdout)
-            print(result.stderr)
+        ], filename, show_prints_c)
 
     return filename
 # @njit
@@ -66,7 +115,11 @@ def create_network2D(parameters2D, filename_neuron_params = None, sim_l = False,
         filename_params = f"2D_initial_configurations/2D_neurons_params_{parameters2D['geometry']}_{parameters2D['BC_type']}_random_L{parameters2D['L']:.1f}_rho{parameters2D['rho']:.0f}_d{parameters2D['d_mean']:.2f}.txt"
     else:
         filename_params = f"2D_initial_configurations/2D_neurons_params_{parameters2D['geometry']}_{parameters2D['BC_type']}_agg_nc{parameters2D['n_centers']}_s{parameters2D['base_sigma']:.4f}_L{parameters2D['L']:.1f}_rho{parameters2D['rho']:.0f}_d{parameters2D['d_mean']:.2f}.txt"
-    
+
+    # Antes este argumento no se usaba
+    if filename_neuron_params is not None:
+        filename_params = filename_neuron_params
+
     # --------------------------------
 
     if parameters2D["agg"] == 0:
@@ -82,12 +135,17 @@ def create_network2D(parameters2D, filename_neuron_params = None, sim_l = False,
         if show_prints_control:
             print("Creating configuration:", output_filename)
 
+        # El C usa n_centers = 0 para saber que la configuración es aleatoria.
+        # Antes se hacía parameters2D["n_centers"] = 0, que cambiaba el diccionario del usuario: si después se ponía agg = 1
+        # con el mismo diccionario, 2D_tune_positions dividía entre 0 centros.
         if parameters2D["agg"] == 0:
-            parameters2D["n_centers"] = 0
+            n_centers = 0
+        else:
+            n_centers = parameters2D["n_centers"]
 
-        result = subprocess.run([
-            "./2D_create_network.exe", 
-            filename_params, 
+        result = run_c_program([
+            "./2D_create_network.exe",
+            filename_params,
             str(parameters2D["L"]),
             str(parameters2D["rho"]),
             str(parameters2D["soma_diameter"]),
@@ -96,18 +154,12 @@ def create_network2D(parameters2D, filename_neuron_params = None, sim_l = False,
             str(parameters2D["l_mean"]),
             str(parameters2D["segment_length"]),
             str(parameters2D["sigma_axon_angle"]),
-            str(parameters2D["n_centers"]),
+            str(n_centers),
             str(parameters2D["base_sigma"]),
             str(parameters2D["BC_type"]),
             str(parameters2D["geometry"]),
             str(parameters2D["seed"])
-        ],
-        capture_output=True,
-        text=True)
-        
-        if show_prints_c:
-            print(result.stdout)
-            print(result.stderr)
+        ], output_filename, show_prints_c)
 
     return output_filename
 # @njit
@@ -126,7 +178,7 @@ def run_dynamics_2D(parametersDynamics, parameters2D, alpha, show_prints_c=False
         if show_prints_control:
             print("Simulating dynamics:", filename)
 
-        result = subprocess.run([
+        result = run_c_program([
             "./2D_dynamics.exe",
             parametersDynamics["out_filename"],
             str(parametersDynamics["max_exc_weight"]),
@@ -136,12 +188,8 @@ def run_dynamics_2D(parametersDynamics, parameters2D, alpha, show_prints_c=False
             str(parametersDynamics["seed"]),
             str(sim_number),
             parameters2D["geometry"]
-        ], capture_output=True, text=True)
+        ], filename, show_prints_c)
 
-        if show_prints_c:
-            print(result.stdout)
-            print(result.stderr)
-    
     return filename
 
 # @njit
@@ -160,7 +208,7 @@ def run_dynamics_3D(parametersDynamics, parameters3D, alpha, show_prints_c=False
         if show_prints_control:
             print("Simulating dynamics:", filename)
 
-        result = subprocess.run([
+        result = run_c_program([
             "./3D_dynamics.exe",
             parametersDynamics["out_filename"],
             str(parametersDynamics["max_exc_weight"]),
@@ -169,18 +217,15 @@ def run_dynamics_3D(parametersDynamics, parameters3D, alpha, show_prints_c=False
             str(parametersDynamics["sim_time"]),
             str(parametersDynamics["seed"]),
             str(sim_number)
-        ], capture_output=True, text=True)
+        ], filename, show_prints_c)
 
-        if show_prints_c:
-            print(result.stdout)
-            print(result.stderr)
-    
     return filename
     
 # @njit
 def load_firings(path):
     # Cargar ignorando la primera línea (# time neuron)
-    data = np.loadtxt(path, comments="#")
+    # ndmin=2: antes fallaba si el fichero tenía 0 o 1 spikes
+    data = np.loadtxt(path, comments="#", ndmin=2).reshape(-1, 2)
 
     # Separar columnas
     firings_t = data[:, 0].astype(int)
@@ -200,20 +245,35 @@ def neuron_map_gini2D(filename, parameters2D):
     xmax = ymax = L/2
     cell_size = 0.2 # mm
     n_grid = int(np.round(L / cell_size))
+
+    # En el círculo (R = L/sqrt(pi), como en el C) el dominio es [-R, R]: antes se usaba [-L/2, L/2] y se perdían las neuronas del borde
+    if parameters2D["geometry"] == "circle":
+        R = L / np.sqrt(np.pi)
+        xmin = ymin = -R
+        xmax = ymax = R
+        n_grid = int(np.round(2 * R / cell_size))
     # =========================
     # HISTOGRAMA 2D
     # =========================
 
-    H, _, _ = np.histogram2d(X, Y, bins=n_grid, range=[[xmin,xmax],[ymin,ymax]])
+    H, x_edges, y_edges = np.histogram2d(X, Y, bins=n_grid, range=[[xmin,xmax],[ymin,ymax]])
+
+    # En el círculo solo cuentan las celdas cuyo centro está dentro
+    H_gini = H
+    if parameters2D["geometry"] == "circle":
+        x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
+        y_centers = 0.5 * (y_edges[:-1] + y_edges[1:])
+        Xc, Yc = np.meshgrid(x_centers, y_centers, indexing="ij")
+        H_gini = H[Xc**2 + Yc**2 <= R**2]
 
     # =========================
     # GINI
     # =========================
 
-    bin_sum = H.sum()
+    bin_sum = H_gini.sum()
 
     sum_gini = 0.0
-    H_flat = H.flatten()
+    H_flat = H_gini.flatten()
     H_flat.sort() # Ordenar de menor a mayor
     H_flat = H_flat[::-1]
 
@@ -223,8 +283,8 @@ def neuron_map_gini2D(filename, parameters2D):
         sum_gini += h
         G[i] = sum_gini/bin_sum
 
-    bins = np.arange(1, n_grid*n_grid+1)
-    bins = bins/(n_grid*n_grid)
+    bins = np.arange(1, len(H_flat)+1)
+    bins = bins/len(H_flat)
 
     area_between = np.trapezoid(G-bins, bins)
     Gini = 2*area_between
@@ -247,8 +307,8 @@ def neuron_map_gini2D(filename, parameters2D):
     ax.set_xlabel('X (mm)', fontsize=16, labelpad=10)
     ax.set_ylabel('Y (mm)', fontsize=16, labelpad=10)
 
-    ax.set_xlim(-L/2, L/2)
-    ax.set_ylim(-L/2, L/2)
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(ymin, ymax)
 
     # ax.set_xticks([])
     # ax.set_yticks([])
@@ -303,6 +363,7 @@ def neuron_map_gini2D(filename, parameters2D):
     # ax.set_title(f"Gini coefficient = {Gini:.3f}", fontsize=16)
 
     plt.tight_layout()
+    os.makedirs("plots", exist_ok=True) # antes fallaba si la carpeta no existía
     plt.savefig("plots/2D_neuron_map_gini.svg", dpi=300, bbox_inches='tight')
     plt.show()
 # @njit
@@ -325,10 +386,10 @@ def run_3D_tune_positions(parameters3D, show_prints_c = False, show_prints_contr
         if show_prints_control:
             print("Creating configuration:", filename)
 
-        if parameters3D["agg"] == 0:
-            parameters3D["n_centers"] = 0
-
-        result = subprocess.run([
+        # Antes se hacía parameters3D["n_centers"] = 0 con agg = 0, que cambiaba el diccionario del usuario
+        # y create_network3D dependía de ello (si la configuración ya existía, el C nombraba la red como agregada).
+        # Ahora create_network3D usa su propia variable.
+        result = run_c_program([
             "./3D_tune_positions.exe",
             str(parameters3D["L"]),
             str(parameters3D["height"]),
@@ -344,14 +405,10 @@ def run_3D_tune_positions(parameters3D, show_prints_c = False, show_prints_contr
             str(parameters3D["n_centers"]),
             str(parameters3D["base_sigma"]),
             str(parameters3D["BC_type"]),
-            str(parameters3D["geometry"]), 
+            str(parameters3D["geometry"]),
             str(parameters3D["seed"])
-        ], capture_output=True, text=True)
+        ], filename, show_prints_c)
 
-        if show_prints_c:
-            print(result.stdout)
-            print(result.stderr)
-        
     return filename
 # @njit
 def neuron_map_adj2D(filename_in, A, parameters2D, n_grid=20):
@@ -361,7 +418,7 @@ def neuron_map_adj2D(filename_in, A, parameters2D, n_grid=20):
     # =========================
     # CARGA DE DATOS
     # =========================
-    X, Y, Soma_Diameter, Dendrite_Diameter, Axon_Length = load_neuron_params(filename_in)
+    X, Y, Soma_Diameter, Dendrite_Diameter = load_neuron_params(filename_in) # antes 5 valores: load_neuron_params devuelve 4
 
     # =========================
     # DOMINIO ESPACIAL
@@ -449,8 +506,14 @@ def create_network3D(parameters3D, show_prints_c = False, show_prints_control = 
         if show_prints_control:
             print("Creating configuration:", output_filename)
 
-        result = subprocess.run([
-            "./3D_create_network.exe", 
+        # El C usa n_centers = 0 para saber que la configuración es aleatoria
+        if parameters3D["agg"] == 0:
+            n_centers = 0
+        else:
+            n_centers = parameters3D["n_centers"]
+
+        result = run_c_program([
+            "./3D_create_network.exe",
             filename,
             str(parameters3D["L"]),
             str(parameters3D["height"]),
@@ -462,16 +525,12 @@ def create_network3D(parameters3D, show_prints_c = False, show_prints_control = 
             str(parameters3D["segment_length"]),
             str(parameters3D["sigma_pol"]),
             str(parameters3D["sigma_azi"]),
-            str(parameters3D["n_centers"]),
+            str(n_centers),
             str(parameters3D["base_sigma"]),
             str(parameters3D["BC_type"]),
-            str(parameters3D["geometry"]), 
+            str(parameters3D["geometry"]),
             str(parameters3D["seed"])
-        ],capture_output=True, text=True)
-        
-        if show_prints_c:
-            print(result.stdout)
-            print(result.stderr)
+        ], output_filename, show_prints_c)
 
     return output_filename
 # @njit
@@ -486,12 +545,15 @@ def neuron_map_gini3D(filename, parameters3D):
     # filename = '3D_initial_configurations/3D_neurons_params_agg_nc50_s0.10_L2.0_rho125_l1.00.txt'
 
     # ====== CARGA ======
-    X, Y, Z, Soma_Diameter, Dendrite_Diameter, Axon_Length = load_neuron_params_3D(filename)
+    X, Y, Z, Soma_Diameter, Dendrite_Diameter = load_neuron_params_3D(filename) # antes 6 valores: devuelve 5
 
     # ====== DOMINIO ======
+    # El eje z va de -h/2 a h/2 (antes de -L/2 a L/2: con h < L la mitad de las celdas quedaban siempre vacías y Λ salía más alto)
     L = parameters3D["L"]
-    xmin = ymin = zmin = -L/2
-    xmax = ymax = zmax =  L/2
+    xmin = ymin = -L/2
+    xmax = ymax =  L/2
+    zmin = -parameters3D["height"]/2
+    zmax =  parameters3D["height"]/2
 
     # ====== HISTOGRAMA 3D ======
     n_grid = 20
@@ -543,7 +605,7 @@ def neuron_map_gini3D(filename, parameters3D):
 
     ax1.set_xlim(-L/2, L/2)
     ax1.set_ylim(-L/2, L/2)
-    ax1.set_zlim(-L/2, L/2)
+    ax1.set_zlim(zmin, zmax)
 
     ax1.set_xlabel('X (mm)', fontsize=16, labelpad=10)
     ax1.set_ylabel('Y (mm)', fontsize=16, labelpad=10)
@@ -551,7 +613,7 @@ def neuron_map_gini3D(filename, parameters3D):
 
     ax1.tick_params(labelsize=14)
 
-    ax1.set_box_aspect([1,1,1])
+    ax1.set_box_aspect([L, L, parameters3D["height"]])
 
     # ax1.set_title("Neuron positions (3D)")
 
@@ -617,6 +679,8 @@ def load_A3D(path, N=None, dtype=np.uint16):
     edges = pd.read_csv(path, sep=r"\s+")
 
     if N is None:
+        # El fichero no guarda N: si las últimas neuronas no tienen ningún par, N sale más pequeño. Mejor pasar N.
+        warnings.warn("load_A3D sin N: se toma el índice máximo + 1, que puede ser menor que el número de neuronas.")
         N = int(max(edges["source"].max(), edges["target"].max()) + 1)
 
     A = np.zeros((N, N), dtype=dtype)
@@ -668,7 +732,7 @@ def neuron_map_adj3D(filename_in, A, parameters3D):
     # =========================
     # CARGA
     # =========================
-    X, Y, Z, Soma_Diameter, Dendrite_Diameter, Axon_Length = load_neuron_params_3D(filename_in)
+    X, Y, Z, Soma_Diameter, Dendrite_Diameter = load_neuron_params_3D(filename_in) # antes 6 valores: devuelve 5
     # A = load_A(filename_out)
 
     # =========================
@@ -693,14 +757,14 @@ def neuron_map_adj3D(filename_in, A, parameters3D):
 
     ax1.set_xlim(-L/2, L/2)
     ax1.set_ylim(-L/2, L/2)
-    ax1.set_zlim(-L/2, L/2)
+    ax1.set_zlim(-parameters3D["height"]/2, parameters3D["height"]/2)
 
     ax1.set_xlabel('X (mm)', fontsize=16, labelpad=10)
     ax1.set_ylabel('Y (mm)', fontsize=16, labelpad=10)
     ax1.set_zlabel('Z (mm)', fontsize=16, labelpad=10)
 
     ax1.tick_params(labelsize=14)
-    ax1.set_box_aspect([1, 1, 1])
+    ax1.set_box_aspect([L, L, parameters3D["height"]])
 
     # fija la vista para que no quede raro
     ax1.view_init(elev=20, azim=-60)
@@ -981,6 +1045,7 @@ def modify_A_alpha2D(A, alpha, parameters2D, seed=None, new_sim = False, GC = Tr
         output_filename = f"2D_dynamics/networks_for_dynamics/2D_adjacency_matrix_{parameters2D['geometry']}_{parameters2D['BC_type']}_agg_nc{parameters2D['n_centers']}_s{parameters2D['base_sigma']:.4f}_L{parameters2D['L']:.1f}_rho{parameters2D['rho']:.0f}_l{parameters2D['l_mean']:.2f}_d{parameters2D['d_mean']:.2f}_a{alpha:.2f}_sim{sim}.txt"
 
     path = Path(output_filename)
+    path.parent.mkdir(parents=True, exist_ok=True) # antes fallaba si 2D_dynamics/networks_for_dynamics/ no existía
     if path.exists() and not new_sim:
         # print(f"Modified adjacency matrix already exists with alpha = {alpha:.2f}:", output_filename)
         A_new = load_A(output_filename)
@@ -1025,12 +1090,14 @@ def modify_A_alpha3D(A, alpha, parameters3D, seed=None, new_sim = False, sim = 0
     seed: semilla para reproducibilidad (opcional)
     new_sim: flag para indicar si es una nueva simulación
     """
+    # Con la altura h en el nombre, como en modify_A_alpha3D_fast y run_dynamics_3D (antes faltaba y run_dynamics_3D buscaba otro fichero)
     if parameters3D["agg"] == 0:
-        output_filename = f"3D_dynamics/networks_for_dynamics/3D_adjacency_matrix_{parameters3D['geometry']}_{parameters3D['BC_type']}_random_L{parameters3D['L']:.1f}_rho{parameters3D['rho']:.0f}_l{parameters3D['l_mean']:.2f}_d{parameters3D['d_mean']:.2f}_a{alpha:.2f}_sim{sim}.txt"
+        output_filename = f"3D_dynamics/networks_for_dynamics/3D_adjacency_matrix_{parameters3D['geometry']}_{parameters3D['BC_type']}_random_L{parameters3D['L']:.1f}_h{parameters3D['height']:.2f}_rho{parameters3D['rho']:.0f}_l{parameters3D['l_mean']:.2f}_d{parameters3D['d_mean']:.2f}_a{alpha:.2f}_sim{sim}.txt"
     else:
-        output_filename = f"3D_dynamics/networks_for_dynamics/3D_adjacency_matrix_{parameters3D['geometry']}_{parameters3D['BC_type']}_agg_nc{parameters3D['n_centers']}_s{parameters3D['base_sigma']:.4f}_L{parameters3D['L']:.1f}_rho{parameters3D['rho']:.0f}_l{parameters3D['l_mean']:.2f}_d{parameters3D['d_mean']:.2f}_a{alpha:.2f}_sim{sim}.txt"
+        output_filename = f"3D_dynamics/networks_for_dynamics/3D_adjacency_matrix_{parameters3D['geometry']}_{parameters3D['BC_type']}_agg_nc{parameters3D['n_centers']}_s{parameters3D['base_sigma']:.4f}_L{parameters3D['L']:.1f}_h{parameters3D['height']:.2f}_rho{parameters3D['rho']:.0f}_l{parameters3D['l_mean']:.2f}_d{parameters3D['d_mean']:.2f}_a{alpha:.2f}_sim{sim}.txt"
 
     path = Path(output_filename)
+    path.parent.mkdir(parents=True, exist_ok=True) # antes fallaba si 3D_dynamics/networks_for_dynamics/ no existía
     if path.exists() and not new_sim:
         print(f"Modified adjacency matrix already exists with alpha = {alpha:.2f}:", output_filename)
         A_new = load_A(output_filename)
@@ -1180,6 +1247,7 @@ def modify_A_alpha3D_fast(
         )
 
     path = Path(output_filename)
+    path.parent.mkdir(parents=True, exist_ok=True) # antes fallaba si 3D_dynamics/networks_for_dynamics/ no existía
 
     if path.exists() and not new_sim:
         print(f"Modified adjacency matrix already exists with alpha = {alpha:.2f}: {output_filename}")
@@ -1352,7 +1420,7 @@ def detect_peaks_adaptive(signal, time=None, smooth=True,
 # @njit
 def build_temporal_neuron_series(filename, time_window=25, SIM_TIME = 5000, N=1000):
 
-    data = np.loadtxt(filename, skiprows=1)
+    data = np.loadtxt(filename, skiprows=1, ndmin=2).reshape(-1, 2) # ndmin=2: antes fallaba con 0 o 1 spikes
     firings_t = data[:, 0].astype(int)
     firings_i = data[:, 1].astype(int)
 
@@ -1427,7 +1495,8 @@ def plot_raster_interleaved_inhibitory(
     xlabel='Time (ms)',
     ylabel='Neuron',
     fontsize=16,
-    ticksize=14
+    ticksize=14,
+    inhibitory=None
 ):
     """
     Plotea un raster reorganizando las neuronas inhibitorias para que no aparezcan
@@ -1435,7 +1504,11 @@ def plot_raster_interleaved_inhibitory(
 
     Supone que:
     - los índices de neurona empiezan en 1
-    - las últimas inhibitory_fraction*N neuronas son inhibitorias
+    - si inhibitory es None, las últimas inhibitory_fraction*N neuronas son inhibitorias (versión antigua del C).
+      Ahora el C sortea las inhibitorias al azar: pasa inhibitory = load_inhibitory(filename_dynamics).
+
+    inhibitory : array-like, opcional
+        Índices (desde 1) de las neuronas inhibitorias.
 
     Parámetros
     ----------
@@ -1466,13 +1539,22 @@ def plot_raster_interleaved_inhibitory(
     # Número total de neuronas inferido del raster
     N = int(np.max(firings_i))
 
-    # Separación excitadoras / inhibitorias
-    N_exc = int(round((1.0 - inhibitory_fraction) * N))
-    N_inh = N - N_exc
+    if inhibitory is None:
+        # Separación excitadoras / inhibitorias
+        N_exc = int(round((1.0 - inhibitory_fraction) * N))
+        N_inh = N - N_exc
 
-    # Índices originales en base 0
-    exc = np.arange(0, N_exc)          # excitadoras
-    inh = np.arange(N_exc, N)          # inhibitorias
+        # Índices originales en base 0
+        exc = np.arange(0, N_exc)          # excitadoras
+        inh = np.arange(N_exc, N)          # inhibitorias
+    else:
+        N = max(N, int(np.max(inhibitory)))
+        is_inh = np.zeros(N, dtype=bool)
+        is_inh[np.asarray(inhibitory, dtype=int) - 1] = True
+        exc = np.where(~is_inh)[0]
+        inh = np.where(is_inh)[0]
+        N_exc = len(exc)
+        N_inh = len(inh)
 
     # Construimos un nuevo orden intercalando inhibitorias uniformemente
     new_order = []
@@ -1914,7 +1996,7 @@ def plot_full_panel(
 
 def compile_c_codes(show_prints_c=False):
 
-    gcc = "C:/msys64/ucrt64/bin/gcc.exe"
+    gcc = find_gcc() # antes la ruta de Windows estaba fija
 
     common_flags = [
         "-Wall",
@@ -1924,51 +2006,16 @@ def compile_c_codes(show_prints_c=False):
         "-funroll-loops"
     ]
 
-    tune_positions = subprocess.run([
-        gcc,
-        *common_flags,
-        "2D_tune_positions.c",
-        "2D_functions.c",
-        "-o",
-        "2D_tune_positions.exe",
-        "-lm"
-    ], check=True, capture_output=True)
+    # Si gcc falla, sale el mensaje de error de gcc (antes solo CalledProcessError)
+    for program in ["2D_tune_positions", "2D_create_network", "2D_dynamics"]:
+        result = compile_c_program(gcc, common_flags, [f"{program}.c", "2D_functions.c"], f"{program}.exe")
+        if show_prints_c:
+            print(result.stdout)
+            print(result.stderr)
 
-    if show_prints_c:
-        print(tune_positions.stdout.decode())
-        print(tune_positions.stderr.decode())
+def compile_c_codes3D(show_prints_c=False):
 
-    create_network = subprocess.run([
-        gcc,
-        *common_flags,
-        "2D_create_network.c",
-        "2D_functions.c",
-        "-o",
-        "2D_create_network.exe",
-        "-lm"
-    ], check=True, capture_output=True)
-
-    if show_prints_c:
-        print(create_network.stdout.decode())
-        print(create_network.stderr.decode())
-
-    dynamics = subprocess.run([
-        gcc,
-        *common_flags,
-        "2D_dynamics.c",
-        "2D_functions.c",
-        "-o",
-        "2D_dynamics.exe",
-        "-lm"
-    ], check=True, capture_output=True)
-
-    if show_prints_c:
-        print(dynamics.stdout.decode())
-        print(dynamics.stderr.decode())
-
-def compile_c_codes3D():
-
-    gcc = "C:/msys64/ucrt64/bin/gcc.exe"
+    gcc = find_gcc() # antes la ruta de Windows estaba fija
 
     common_flags = [
         "-O3",
@@ -1977,36 +2024,12 @@ def compile_c_codes3D():
         "-funroll-loops"
     ]
 
-    create = subprocess.run([
-        gcc,
-        *common_flags,
-        "3D_create_network.c",
-        "3D_functions.c",
-        "-o",
-        "3D_create_network.exe",
-        "-lm"
-    ], check=True, capture_output=True)
-
-    tune_positions = subprocess.run([
-        gcc,
-        "-Wall",
-        *common_flags,
-        "3D_tune_positions.c",
-        "3D_functions.c",
-        "-o",
-        "3D_tune_positions.exe",
-        "-lm"
-    ], check=True, capture_output=True)
-
-    dynamics = subprocess.run([
-        gcc,
-        *common_flags,
-        "3D_dynamics.c",
-        "3D_functions.c",
-        "-o",
-        "3D_dynamics.exe",
-        "-lm"
-    ], check=True, capture_output=True)
+    # Si gcc falla, sale el mensaje de error de gcc (antes solo CalledProcessError)
+    for program in ["3D_create_network", "3D_tune_positions", "3D_dynamics"]:
+        result = compile_c_program(gcc, common_flags, [f"{program}.c", "3D_functions.c"], f"{program}.exe")
+        if show_prints_c:
+            print(result.stdout)
+            print(result.stderr)
 
 
 def get_GC(A):
@@ -2044,12 +2067,14 @@ def create_network(parametersStructure, alpha = 0.2, seed=None, new_sim=False, b
 def create_network_3D(parametersStructure, alpha = 0.2, seed=None, new_sim=False, build_network = True, show_prints_c = False, show_prints_control = False):
     
     filename_neuron_params = run_3D_tune_positions(parametersStructure, new_sim=new_sim, show_prints_c=show_prints_c, show_prints_control=show_prints_control)
-    
+
     filename_adj = None
-    
+
     if build_network:
+        # El C 3D guarda una lista de aristas: antes se leía con load_A (matriz entera) y fallaba
+        N = len(load_neuron_params_3D(filename_neuron_params)[0])
         ADJ_matrix, filename_adj = modify_A_alpha3D(
-            load_A(create_network3D(parametersStructure, new_sim=new_sim, show_prints_c=show_prints_c, show_prints_control=show_prints_control)),
+            load_A3D(create_network3D(parametersStructure, new_sim=new_sim, show_prints_c=show_prints_c, show_prints_control=show_prints_control), N),
             alpha,
             parametersStructure,
             seed=seed,
@@ -2179,7 +2204,9 @@ def properties_of_network(A, directed=True):
     properties['mean_degree'] = np.mean(np.sum(A, axis=1))
     properties['degree_distribution'] = degree_distribution(A, normalize=True)
     properties['clustering_coefficient'] = nx.average_clustering(G.to_undirected())
-    properties['average_path_length'] = nx.average_shortest_path_length(G) if nx.is_connected(G.to_undirected()) else np.inf
+    # En una red dirigida, average_shortest_path_length exige que sea fuertemente conexa (antes se comprobaba en la no dirigida y fallaba con GC=False)
+    connected = nx.is_strongly_connected(G) if directed else nx.is_connected(G)
+    properties['average_path_length'] = nx.average_shortest_path_length(G) if connected else np.inf
     properties['degree_assortativity'] = nx.degree_assortativity_coefficient(G)
     properties['modularity'] = nx.algorithms.community.modularity(G, nx.algorithms.community.greedy_modularity_communities(G.to_undirected()))
 
@@ -2224,11 +2251,14 @@ def compute_gini_3D(
         xmin = ymin = -R
         xmax = ymax =  R
 
-    n_grid = int(np.round(L / cell_size))
+    # Vóxeles cúbicos de lado cell_size, como dice el artículo. Antes había n_grid celdas también en z,
+    # así que con h < L las celdas eran más finas en z (h/n_grid) que en x e y (L/n_grid).
+    n_grid = int(np.round((xmax - xmin) / cell_size))
+    n_grid_z = max(1, int(np.round(height / cell_size)))
 
     H, edges = np.histogramdd(
         np.vstack([X, Y, Z]).T,
-        bins=n_grid,
+        bins=(n_grid, n_grid, n_grid_z),
         range=[[xmin, xmax], [ymin, ymax], [zmin, zmax]]
     )
 
@@ -2274,8 +2304,8 @@ def compute_gini_slices_3D(
         xmin = ymin = -R
         xmax = ymax =  R
 
-    n_grid = int(np.round(L / cell_size))
-    n_slices = int(np.round(height / slice_thickness))
+    n_grid = int(np.round((xmax - xmin) / cell_size)) # celdas de cell_size también en el cilindro (dominio 2R)
+    n_slices = max(1, int(np.round(height / slice_thickness)))
 
     z_edges = np.linspace(zmin, zmax, n_slices + 1)
 
@@ -2376,11 +2406,13 @@ def plot_spatial_distr_AND_adjacency_3D(
     # Gini 3D volumetrico
     # =====================================================
 
-    n_grid = int(np.round(L / cell_size))
+    # Vóxeles cúbicos de lado cell_size (antes n_grid celdas también en z: con h < L eran más finas en z)
+    n_grid = int(np.round((xmax - xmin) / cell_size))
+    n_grid_z = max(1, int(np.round(parametersStructure["height"] / cell_size)))
 
     H, edges = np.histogramdd(
         np.vstack([X, Y, Z]).T,
-        bins=n_grid,
+        bins=(n_grid, n_grid, n_grid_z),
         range=[[xmin, xmax], [ymin, ymax], [zmin, zmax]]
     )
 
@@ -2389,7 +2421,7 @@ def plot_spatial_distr_AND_adjacency_3D(
 
     elif geometry == "cylinder":
         x_centers = 0.5 * (edges[0][:-1] + edges[0][1:])
-        y_centers = 0.5 * (edges[1][:-1] + edges[1:])
+        y_centers = 0.5 * (edges[1][:-1] + edges[1][1:]) # antes edges[1:] y fallaba en el cilindro
         z_centers = 0.5 * (edges[2][:-1] + edges[2][1:])
 
         Xc, Yc, Zc = np.meshgrid(
@@ -2409,7 +2441,8 @@ def plot_spatial_distr_AND_adjacency_3D(
     # Gini 2D por capas
     # =====================================================
 
-    n_slices = int(np.round(L / slice_thickness))
+    # Capas de grosor slice_thickness a lo largo de la altura (antes L / slice_thickness: con h = 1 y L = 3 salían capas de 0.05 mm)
+    n_slices = max(1, int(np.round(parametersStructure["height"] / slice_thickness)))
     z_edges = np.linspace(zmin, zmax, n_slices + 1)
 
     Gini_slices = []
@@ -2620,13 +2653,26 @@ def measure_gini2D(filename_neuron_params, parametersStructure, n_grid=20):
     xmin = ymin = -L/2
     xmax = ymax = L/2
 
+    # En el círculo (R = L/sqrt(pi), como en el C): dominio [-R, R] y solo las celdas dentro del círculo.
+    # Antes se usaba [-L/2, L/2] y se perdían las neuronas cerca del borde
+    if parametersStructure["geometry"] == "circle":
+        R = L / np.sqrt(np.pi)
+        xmin = ymin = -R
+        xmax = ymax = R
+
     H, x_edges, y_edges = np.histogram2d(
         X, Y,
         bins=n_grid,
         range=[[xmin, xmax], [ymin, ymax]]
     )
 
-    H_valid = H.flatten()
+    if parametersStructure["geometry"] == "circle":
+        x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
+        y_centers = 0.5 * (y_edges[:-1] + y_edges[1:])
+        Xc, Yc = np.meshgrid(x_centers, y_centers, indexing="ij")
+        H_valid = H[Xc**2 + Yc**2 <= R**2]
+    else:
+        H_valid = H.flatten()
 
     bin_sum = H_valid.sum()
 
@@ -2828,6 +2874,7 @@ def plot_spatial_distr_AND_adjacency(filename_neuron_params, A, parametersStruct
     ax2.tick_params(axis='both', which='major', labelsize=16)
 
     plt.tight_layout()
+    os.makedirs("figures_TFM", exist_ok=True) # antes fallaba si la carpeta no existía (final_notebook.ipynb terminaba con este error)
     plt.savefig("figures_TFM/spatial_distribution_and_adjacency.png", dpi=600, bbox_inches="tight", transparent = True)
     plt.show()
 
@@ -3074,7 +3121,8 @@ def compute_spatial_gini(X, Y, L, geometry="square", n_grid=30):
         usa todos los bins del dominio cuadrado [-L/2, L/2] x [-L/2, L/2].
 
     Para geometry='circle':
-        usa solo los bins cuyo centro cae dentro del círculo de radio R = L/2.
+        usa el dominio [-R, R] x [-R, R] con R = L/sqrt(pi) (el mismo radio que en el C)
+        y solo los bins cuyo centro cae dentro del círculo.
 
     Returns
     -------
@@ -3090,6 +3138,11 @@ def compute_spatial_gini(X, Y, L, geometry="square", n_grid=30):
 
     xmin = ymin = -L / 2
     xmax = ymax =  L / 2
+
+    # Antes el histograma usaba [-L/2, L/2] también en el círculo y se perdían las neuronas cerca del borde
+    if geometry == "circle":
+        xmin = ymin = -L / np.sqrt(np.pi)
+        xmax = ymax =  L / np.sqrt(np.pi)
 
     H, x_edges, y_edges = np.histogram2d(
         X, Y,
@@ -3182,11 +3235,12 @@ def plot_F_rusterGNA(filename_dynamics, F, order, SIM_TIME = 10000, N=1000, xlim
     # Derecha arriba: raster plot
     # =====================================================
 
-    #Ordenar el raster con el mismo orden que la matriz funcional
-    old_to_new = np.empty(N, dtype=int)
-    old_to_new[order] = np.arange(N)
+    #Ordenar el raster con el mismo orden que la matriz funcional (con order = None antes fallaba)
+    if order is not None:
+        old_to_new = np.empty(N, dtype=int)
+        old_to_new[order] = np.arange(N)
 
-    firings_i = old_to_new[firings_i - 1] + 1
+        firings_i = old_to_new[firings_i - 1] + 1
 
     ax_raster = fig.add_subplot(gs[0, 1])
 
@@ -3219,7 +3273,7 @@ def plot_F_rusterGNA(filename_dynamics, F, order, SIM_TIME = 10000, N=1000, xlim
 
     peaks, peak_heights, mean_peak_height, std_peak_height= find_GNA_peaks(GNA)
 
-    ax_gna.set_xlabel("Time (s)", fontsize=18)
+    ax_gna.set_xlabel("Time (ms)", fontsize=18) # el tiempo está en ms
     ax_gna.set_ylabel("GNA", fontsize=18)
     ax_gna.tick_params(axis='both', which='major',
                        labelsize=14, length=6, width=1.2)
@@ -3231,7 +3285,11 @@ def plot_F_rusterGNA(filename_dynamics, F, order, SIM_TIME = 10000, N=1000, xlim
     # Opcional: limitar ventana temporal
     # ax_gna.set_xlim(0, 2)
     print(f"Mean peak height: {mean_peak_height:.4f}, Std peak height: {std_peak_height:.4f}")
-    print(f"Fano factor: {std_peak_height**2 / mean_peak_height:.4f}")
+    # Si no hay picos en la GNA, antes se dividía entre 0
+    if mean_peak_height > 0:
+        print(f"Fano factor: {std_peak_height**2 / mean_peak_height:.4f}")
+    else:
+        print("Fano factor: no GNA peaks")
     plt.tight_layout()
     plt.show()
 
@@ -3258,16 +3316,19 @@ def compute_network_metrics_from_GC(A_GC, N_total, seed=0):
     n_gc = A_GC.shape[0]
 
     if n_gc <= 1:
+        # Mismas claves que en el caso general (antes mean_degree en lugar de mean_degree_in/out y faltaba assortativity)
         return {
             "n_gc": n_gc,
             "gc_fraction": n_gc / N_total,
-            "mean_degree": np.nan,
+            "mean_degree_in": np.nan,
+            "mean_degree_out": np.nan,
             "density": np.nan,
             "modularity": np.nan,
             "clustering": np.nan,
             "avg_shortest_path": np.nan,
             "global_efficiency": np.nan,
             "diameter": np.nan,
+            "assortativity": np.nan
         }
 
     G = nx.from_numpy_array(A_GC, create_using=nx.DiGraph)
@@ -3970,6 +4031,7 @@ def plot_square_vs_circle_degree_smooth(
             pos_bot.height
         ])
 
+    os.makedirs("figures_TFM", exist_ok=True) # antes fallaba si la carpeta no existía
     plt.savefig(
         "figures_TFM/degree_map_with_distributions.pdf",
         format="pdf",

@@ -10,7 +10,7 @@ int main(int argc, char *argv[]) {
     double d_mean, d_sigma;
     double l_mean, l_sigma, sigma_rayleigh;
     double segment_length, sigma_pol, sigma_azi;
-    double R, height;
+    double R = 0.0, height; // R solo se usa en el cilindro
     
     double *somas;
     double *dendrites_diameters;
@@ -26,7 +26,7 @@ int main(int argc, char *argv[]) {
     
     if (argc != 17) {
         printf("Uso:\n");
-        printf("%s L h rho soma_diameter d_mean d_sigma l_mean segment_length sigma_pol sigma_azi agg n_centers base_sigma geometry BC_type seed\n", argv[0]);
+        printf("%s L h rho soma_diameter d_mean d_sigma l_mean segment_length sigma_pol sigma_azi agg n_centers base_sigma BC_type geometry seed\n", argv[0]);
         return 1;
     }
     
@@ -50,7 +50,7 @@ int main(int argc, char *argv[]) {
         ini_ran(seed);
     }
     else{
-        ini_ran(time(NULL));
+        ini_ran(seed_from_clock()); // Antes time(NULL): dos configuraciones creadas en el mismo segundo eran idénticas
     }
 
     if (strcmp(geometry, "cube") == 0 || strcmp(geometry, "cubeBiased") == 0 || strcmp(geometry, "cubeLongRange") == 0){
@@ -60,6 +60,17 @@ int main(int argc, char *argv[]) {
         R = L / sqrt(PI); // Calculate the radius of the circle to maintain the same area as the square
         N = (long)(rho * PI * R * R * height);
     }
+    else{
+        printf("Error: Invalid geometry type. Use 'cube', 'cubeBiased', 'cubeLongRange' or 'cylinder'.\n");
+        return 1;
+    }
+
+    if (strcmp(geometry, "cylinder") == 0 && strcmp(BC_type, "PBC") == 0){
+        printf("Error: Periodic Boundary Conditions (PBC) are not compatible with a cylindrical geometry. Use SW.\n");
+        return 1;
+    }
+
+    MKDIR("3D_initial_configurations"); // Crea la carpeta de salida si no existe (si existe no hace nada)
 
     // printf("N = %d\n", N);
 
@@ -164,7 +175,7 @@ int main(int argc, char *argv[]) {
 
         int base_count = N / n_centers;
         int remainder = N % n_centers;
-        double mean_x, mean_y, mean_z, sigma_x, sigma_y, sigma_z;
+        double mean_x = 0.0, mean_y = 0.0, mean_z = 0.0, sigma_x, sigma_y, sigma_z;
         double variation_sigma;
 
         // base_sigma = 0.1; // Base sigma for the Gaussian distribution of the centers of aggregation

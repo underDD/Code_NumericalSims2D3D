@@ -19,7 +19,7 @@ int main(int argc, char *argv[]) {
     int n_centers;
     double base_sigma;
     double alpha; 
-    double R, height;
+    double R = 0.0, height; // R solo se usa en el cilindro
 
     double *somas;
     double *dendrites_diameters;
@@ -59,7 +59,7 @@ int main(int argc, char *argv[]) {
         ini_ran(seed);
     }
     else{
-        ini_ran((int)time(NULL));
+        ini_ran(seed_from_clock()); // Antes time(NULL): dos programas lanzados en el mismo segundo daban la misma red
     }
 
     sigma_rayleigh = l_mean*sqrt(2/PI); // Sigma parameter for Rayleigh distribution with given mean
@@ -79,11 +79,20 @@ int main(int argc, char *argv[]) {
         R = L / sqrt(PI); // Calculate the radius of the circle to maintain the same area as the square
         N = (long)(rho * PI * R * R * height);
     }
+    else{
+        printf("Unknown geometry: %s. Use cube, cubeBiased, cubeLongRange or cylinder.\n", geometry);
+        exit(1);
+    }
+
+    if (strcmp(geometry, "cylinder") == 0 && strcmp(BC_type, "PBC") == 0){
+        printf("Periodic Boundary Conditions (PBC) are not compatible with a cylindrical geometry. Use SW.\n");
+        exit(1);
+    }
 
     printf("Parameters loaded from file: %s\n", filename);
     printf("L = %.1lf\n", L);
     printf("height = %.2lf\n", height);
-    printf("rho = %.0f --> N = %d\n", rho, N);
+    printf("rho = %.0f --> N = %ld\n", rho, N);
     printf("soma_diameter = %.3lf\n", soma_diameter);
     printf("d_mean = %.3lf\n", d_mean);
     printf("d_sigma = %.3lf\n", d_sigma);
@@ -98,7 +107,7 @@ int main(int argc, char *argv[]) {
     printf("BC_type = %s\n", BC_type);
     printf("Geometry = %s\n", geometry);
 
-    fgets(filename, MAX_STRING_LENGTH, neurons_params); // Skip header line
+    if (fgets(filename, MAX_STRING_LENGTH, neurons_params) == NULL){ printf("Error: empty file %s\n", argv[1]); exit(1); } // Skip header line
     printf("Header line skipped: %s\n", filename);
 
     X = (double *)malloc(N * sizeof(double));
@@ -109,8 +118,29 @@ int main(int argc, char *argv[]) {
     dendrites_diameters = (double *)malloc(N * sizeof(double));
     axon_lengths = (double *)malloc(N * sizeof(double));
 
-    for(int i = 0; i < N; i++){
-        fscanf(neurons_params, "%lf\t%lf\t%lf\t%lf\t%lf\n", &X[i], &Y[i], &Z[i], &somas[i], &dendrites_diameters[i]);
+    // Se lee la línea entera y se toman las 5 primeras columnas.
+    // En los agregados el fichero tiene 9 columnas (X Y Z soma dendrita agg_center center_x center_y center_z) y antes,
+    // con fscanf de 5 columnas, se seguía leyendo en la misma línea: las neuronas quedaban con los datos cruzados.
+    char line[MAX_STRING_LENGTH];
+    long n_read = 0;
+    while (fgets(line, MAX_STRING_LENGTH, neurons_params) != NULL){
+        double x_line, y_line, z_line, soma_line, dendrite_line;
+        if (sscanf(line, "%lf %lf %lf %lf %lf", &x_line, &y_line, &z_line, &soma_line, &dendrite_line) != 5){
+            continue; // línea vacía
+        }
+        if (n_read < N){
+            X[n_read] = x_line;
+            Y[n_read] = y_line;
+            Z[n_read] = z_line;
+            somas[n_read] = soma_line;
+            dendrites_diameters[n_read] = dendrite_line;
+        }
+        n_read++;
+    }
+
+    if (n_read != N){
+        printf("Error: %s has %ld neurons but N = %ld for these parameters (L, h, rho, geometry).\n", argv[1], n_read, N);
+        exit(1);
     }
 
     for(int i = 0; i < N; i++){
@@ -123,6 +153,9 @@ int main(int argc, char *argv[]) {
     // alpha = atof(argv[1]); // ! CONNECTION PROBABILITY
 
 // ! FILENAME TO SAVE THE POSITIONS OF THE AXONS TO THE SIMULATION
+
+    MKDIR("3D_axon_simulation"); // Crea las carpetas de salida si no existen (si existen no hace nada)
+    MKDIR("3D_created_networks");
 
     if (n_centers == 0){
         sprintf(filename_simulation, "3D_axon_simulation/3D_axon_positions_%s_%s_random_L%.1lf_h%.2lf_rho%.0f_l%.2f_d%.2f.txt", geometry, BC_type, L, height, rho, l_mean, d_mean);
@@ -325,6 +358,9 @@ int main(int argc, char *argv[]) {
                 PBC(&end_segment_vector_x, L);
                 PBC(&end_segment_vector_y, L);
                 PBC(&end_segment_vector_z, height);
+
+                // Antes en PBC solo se guardaba la cabecera. End ya está dentro de la caja: si el segmento cruza el borde, End sale por el lado opuesto
+                fprintf(axon_simulation, "%d\t%d\t%f\t%f\t%f\t%f\t%f\t%f\n", i, k, initial_segment_vector_x, initial_segment_vector_y, initial_segment_vector_z, end_segment_vector_x, end_segment_vector_y, end_segment_vector_z);
             }
             else if ((strcmp(geometry, "cube") == 0 ||
                     strcmp(geometry, "cubeBiased") == 0 ||

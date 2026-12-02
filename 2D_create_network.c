@@ -17,7 +17,7 @@ int main(int argc, char *argv[]) {
     int n_centers;
     double base_sigma;
     // double alpha;
-    double R;
+    double R = 0.0; // solo se usa en el círculo (inicializado para que gcc no avise)
     int seed;
     
     double *somas;
@@ -51,7 +51,7 @@ int main(int argc, char *argv[]) {
     strcpy(geometry, argv[13]);
     seed = atoi(argv[14]);
     if (seed == 0){
-        seed = time(NULL);
+        seed = seed_from_clock(); // Antes time(NULL): dos programas lanzados en el mismo segundo daban la misma red
     }
     ini_ran(seed);
 
@@ -72,6 +72,15 @@ int main(int argc, char *argv[]) {
         R = L / sqrt(PI); // Calculate the radius of the circle to maintain the same area as the square
         N_neurons = (int)(rho * PI * R * R);
     }
+    else{
+        printf("Unknown geometry: %s. Use square, squareLongRange or circle.\n", geometry);
+        exit(1);
+    }
+
+    if (strcmp(geometry, "circle") == 0 && strcmp(BC_type, "PBC") == 0){
+        printf("Periodic Boundary Conditions (PBC) are not compatible with a circular geometry. Use SW.\n");
+        exit(1);
+    }
     // N_neurons = (int)((L/soma_diameter) * (L/soma_diameter)); // Ensure the number of neurons does not exceed the maximum possible given the soma diameter
 
     printf("Parameters loaded from file: %s\n", filename);
@@ -90,7 +99,7 @@ int main(int argc, char *argv[]) {
     printf("BC_type = %s\n", BC_type);
     printf("Geometry = %s\n", geometry);
 
-    fgets(filename, MAX_STRING_LENGTH, neurons_params); // Read the header line
+    if (fgets(filename, MAX_STRING_LENGTH, neurons_params) == NULL){ printf("Error: empty file %s\n", argv[1]); exit(1); } // Read the header line
     printf("Heades line skipped: %s\n", filename);
 
     X = (double *)malloc(N_neurons * sizeof(double));
@@ -100,8 +109,28 @@ int main(int argc, char *argv[]) {
     dendrites_diameters = (double *)malloc(N_neurons * sizeof(double));
     axon_lengths = (double *)malloc(N_neurons * sizeof(double));
 
-    for(int i = 0; i < N_neurons; i++){
-        fscanf(neurons_params, "%lf\t%lf\t%lf\t%lf\n", &X[i], &Y[i], &somas[i], &dendrites_diameters[i]);
+    // Se lee la línea entera y se toman las 4 primeras columnas.
+    // En los agregados el fichero tiene 7 columnas (X Y soma dendrita agg_center center_x center_y) y antes,
+    // con fscanf de 4 columnas, se seguía leyendo en la misma línea: las neuronas quedaban con los datos cruzados.
+    char line[MAX_STRING_LENGTH];
+    int n_read = 0;
+    while (fgets(line, MAX_STRING_LENGTH, neurons_params) != NULL){
+        double x_line, y_line, soma_line, dendrite_line;
+        if (sscanf(line, "%lf %lf %lf %lf", &x_line, &y_line, &soma_line, &dendrite_line) != 4){
+            continue; // línea vacía
+        }
+        if (n_read < N_neurons){
+            X[n_read] = x_line;
+            Y[n_read] = y_line;
+            somas[n_read] = soma_line;
+            dendrites_diameters[n_read] = dendrite_line;
+        }
+        n_read++;
+    }
+
+    if (n_read != N_neurons){
+        printf("Error: %s has %d neurons but N = %d for these parameters (L, rho, geometry).\n", argv[1], n_read, N_neurons);
+        exit(1);
     }
 
     for(int i = 0; i < N_neurons; i++){
@@ -114,6 +143,9 @@ int main(int argc, char *argv[]) {
     // alpha = atof(argv[1]); // ! CONNECTION PROBABILITY
 
 // ! FILENAME TO SAVE THE POSITIONS OF THE AXONS TO THE SIMULATION
+
+    MKDIR("2D_axon_simulation"); // Crea las carpetas de salida si no existen (si existen no hace nada)
+    MKDIR("2D_created_networks");
 
     if (n_centers == 0){
         sprintf(filename_simulation, "2D_axon_simulation/2D_axon_positions_%s_%s_random_L%.1lf_rho%.0f_l%.2f_d%.2f.txt", geometry, BC_type, L, rho, l_mean, d_mean);
@@ -166,7 +198,7 @@ int main(int argc, char *argv[]) {
         fflush(stdout);
         double initial_segment_vector_x, initial_segment_vector_y;
         double initial_angle; // Initial angle of the axon (randomly distributed between 0 and 2*pi)
-        double xmin, xmax, ymin, ymax;
+        double xmin = 0.0, xmax = 0.0, ymin = 0.0, ymax = 0.0;
         if (strcmp(geometry, "square") == 0 || strcmp(geometry, "squareLongRange") == 0){
             xmin = -L/2.0;
             xmax = L/2.0;
@@ -253,6 +285,9 @@ int main(int argc, char *argv[]) {
 
                 PBC(&end_segment_vector_x, L);
                 PBC(&end_segment_vector_y, L);
+
+                // Antes en PBC solo se guardaba la cabecera. End ya está dentro de la caja: si el segmento cruza el borde, End sale por el lado opuesto
+                fprintf(axon_simulation, "%d\t%d\t%f\t%f\t%f\t%f\n", i, k, initial_segment_vector_x, initial_segment_vector_y, end_segment_vector_x, end_segment_vector_y);
             }
             else if (strcmp(BC_type, "SW") == 0 && (strcmp(geometry, "square") == 0 || strcmp(geometry, "squareLongRange") == 0)){
                 sticky_walls2D(initial_segment_vector_x, initial_segment_vector_y, &dx, &dy,

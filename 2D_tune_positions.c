@@ -2,7 +2,7 @@
 
 int main(int argc, char *argv[]) {
 
-    ini_ran(time(NULL));
+    ini_ran(seed_from_clock()); // Antes time(NULL): dos configuraciones creadas en el mismo segundo eran idénticas
     
     double *X, *Y; // Neuron positions
 
@@ -11,7 +11,7 @@ int main(int argc, char *argv[]) {
     double d_mean, d_sigma;
     double l_mean, l_sigma, sigma_rayleigh; 
     double segment_length, sigma_axon_angle;
-    double R;
+    double R = 0.0; // solo se usa en el círculo (inicializado para que gcc no avise)
 
     double *somas;
     double *dendrites_diameters;
@@ -55,6 +55,13 @@ int main(int argc, char *argv[]) {
         printf("Error: Invalid geometry type. Use 'square', 'squareLongRange', or 'circle'.\n");
         return 1;
     }
+
+    if (strcmp(geometry, "circle") == 0 && strcmp(BC_type, "PBC") == 0){
+        printf("Error: Periodic Boundary Conditions (PBC) are not compatible with a circular geometry. Use SW.\n");
+        return 1;
+    }
+
+    MKDIR("2D_initial_configurations"); // Crea la carpeta de salida si no existe (si existe no hace nada)
 
     // N_neurons = (int)((L/soma_diameter) * (L/soma_diameter)); // Ensure the number of neurons does not exceed the maximum possible given the soma diameter
     
@@ -160,7 +167,7 @@ int main(int argc, char *argv[]) {
         
         int base_count = N_neurons / n_centers;
         int remainder = N_neurons % n_centers;
-        double mean_x, mean_y;
+        double mean_x = 0.0, mean_y = 0.0;
         double sigma_x, sigma_y, variation_sigma;
         
         // base_sigma = 0.05; // Base sigma for the Gaussian distribution of the centers of aggregation

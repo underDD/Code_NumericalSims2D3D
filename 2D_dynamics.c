@@ -2,13 +2,11 @@
 
 int main(int argc, char *argv[]) {
 
-    ini_ran(time(NULL));
-    
     // fprintf(stderr, "Memory allocation error for adjacency matrix.\n");
     if (argc < 9) {
         fprintf(stderr,
             "Usage:\n"
-            "%s adjacency_file max_exc_weight max_inh_weight noise_max sim_time seed geometry\n",
+            "%s adjacency_file max_exc_weight max_inh_weight noise_max sim_time seed sim_number geometry\n",
             argv[0]
         );
         return 1;
@@ -25,6 +23,14 @@ int main(int argc, char *argv[]) {
     char geometry[MAX_STRING_LENGTH];
     strcpy(geometry, argv[8]);
     // srand(seed);
+
+    // Antes se hacía ini_ran(time(NULL)) y la semilla no se usaba: dos dinámicas lanzadas en el mismo segundo eran idénticas.
+    // Igual que en 2D_create_network: seed = 0 --> semilla aleatoria (reloj + proceso).
+    // Se suma sim_number para que cada simulación (sim_number) sea una realización distinta y reproducible
+    if (seed == 0){
+        seed = (unsigned int)seed_from_clock();
+    }
+    ini_ran((int)(seed + (unsigned int)sim_number));
 
     int N = get_matrix_size(adj_filename);
     if (N <= 0) {

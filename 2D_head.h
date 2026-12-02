@@ -12,9 +12,13 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <process.h>
 #define MKDIR(path) _mkdir(path)
+#define GETPID() _getpid()
 #else
+#include <unistd.h>
 #define MKDIR(path) mkdir(path, 0777)
+#define GETPID() getpid()
 #endif
 
 #ifndef M_PI
@@ -42,6 +46,7 @@ extern unsigned char ind_ran,ig1,ig2,ig3;
 float randomIn(double min, double max);
 float Random(void);
 void ini_ran(int SEMILLA);
+int seed_from_clock(void);
 float randomInPR(double min, double max);
 double box_muller(void);
 double sqrt_distance(double x, double y);
@@ -62,15 +67,17 @@ void sticky_walls2D(double initial_segment_vector_x, double initial_segment_vect
 int get_matrix_size(const char *filename);
 int load_adjacency_matrix(const char *filename, uint8_t *AdjMatrix_flat, int N);
 
+void assign_neuron_types(int N, int Ni, int *is_inhibitory);
+
 void init_izhikevich_parameters(
-    int N, int Ne, int Ni,
+    int N, const int *is_inhibitory,
     double *a, double *b, double *c, double *d
 );
 
 void build_weight_matrix(
     const uint8_t *A,
     double *S,
-    int N, int Ne, int Ni,
+    int N, const int *is_inhibitory,
     double max_exc_weight,
     double max_inh_weight
 );

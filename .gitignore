@@ -1,0 +1,15 @@
+# Ejecutables y caché de Python
+*.exe
+__pycache__/
+
+# Ficheros que generan las simulaciones
+2D_initial_configurations/
+2D_created_networks/
+2D_axon_simulation/
+2D_dynamics/
+3D_initial_configurations/
+3D_created_networks/
+3D_axon_simulation/
+3D_dynamics/
+figures_TFM/
+plots/
